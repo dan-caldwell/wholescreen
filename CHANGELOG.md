@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.1] - 2026-12-04
+
+### Fixed
+
+- `wholescreen stop`, `wholescreen restart`, and stopping the app with a signal (such as
+  `kill`) left it running for good once it had given the Dock and the menu bar back, so
+  `./install.sh` could not replace a running copy. The app waited for an answer that
+  could not reach it until it stopped waiting. Quitting from the menu bar, and logging
+  out, were not affected.
+
 ## [1.0.0] - 2026-12-04
 
 The first public release. Wholescreen was called Keyboard Desktop before this, in a

@@ -465,6 +465,13 @@ final class MacSystem: System {
 
     /// Call `then` once every change to the Dock, the menu bar and the Focus asked for
     /// so far has been made, or after `seconds`, whichever is first.
+    ///
+    /// `then` comes by way of the main run loop, not the main queue. Quitting is often
+    /// asked for from a block on the main queue (a signal, the `wholescreen` command), and
+    /// AppKit waits for the answer inside that block, where the main queue is not served
+    /// again until the block is done: an answer sent there would never arrive. The run
+    /// loop is served, in the mode AppKit waits in (modal panel), which is named here as
+    /// well as the common modes rather than trusted to be one of them.
     func settle(within seconds: Double, then: @escaping () -> Void) {
         var called = false
         func once() {
@@ -472,8 +479,15 @@ final class MacSystem: System {
             called = true
             then()
         }
-        chromeQueue.async { DispatchQueue.main.async(execute: once) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: once)
+        let main = CFRunLoopGetMain()
+        let modes = [CFRunLoopMode.commonModes.rawValue, RunLoop.Mode.modalPanel.rawValue as CFString] as CFArray
+        chromeQueue.async {
+            CFRunLoopPerformBlock(main, modes, once)
+            CFRunLoopWakeUp(main)
+        }
+        let timer = Timer(timeInterval: seconds, repeats: false) { _ in once() }
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
     }
 
     func holdNotifications(_ on: Bool) -> Bool {

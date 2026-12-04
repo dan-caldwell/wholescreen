@@ -202,4 +202,25 @@ final class AppTests: XCTestCase {
         XCTAssertFalse(Migration.run(from: root + "/nowhere", into: root + "/other"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root + "/other"))
     }
+
+    /// `wholescreen stop` and a SIGTERM ask the app to quit from a block on the main
+    /// queue, and AppKit waits for the app's answer inside that block, in the modal panel
+    /// run loop mode. The main queue is not served again there, so an answer sent by way
+    /// of it never came, and the app never quit (1.0.0).
+    func testQuittingFromABlockOnTheMainQueueIsAnswered() {
+        let mac = MacSystem()
+        var answered = false, answeredInside = false
+        let done = expectation(description: "the block ran")
+        DispatchQueue.main.async {
+            mac.settle(within: 5) { answered = true }
+            let until = Date().addingTimeInterval(1.5)
+            while !answered && Date() < until {
+                RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.02))
+            }
+            answeredInside = answered
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 4)
+        XCTAssertTrue(answeredInside, "answered while still inside the block")
+    }
 }
