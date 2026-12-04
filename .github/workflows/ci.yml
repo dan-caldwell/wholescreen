@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Test
+        run: swift test
+
+      - name: Build the app (Apple silicon and Intel)
+        run: ./build.sh universal
+
+      - name: Check the app
+        run: |
+          app=build/Wholescreen.app
+          lipo -info "$app/Contents/MacOS/wholescreen"
+          codesign --verify --strict "$app"
+          version="$("$app/Contents/MacOS/wholescreen" version)"
+          plist="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          [[ $version == "$plist" ]] || { echo "::error::The binary says $version, the Info.plist $plist"; exit 1; }
+
+      - name: Check the scripts
+        run: bash -n install.sh build.sh

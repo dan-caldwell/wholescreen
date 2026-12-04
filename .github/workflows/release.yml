@@ -1,0 +1,108 @@
+name: Release
+
+# Push a tag such as v1.0.1 (matching Sources/wholescreen/Version.swift) to build the app
+# for Apple silicon and Intel, and publish it as a GitHub release with the notes from
+# CHANGELOG.md.
+#
+# Signing and notarizing happen when these repository secrets are set, and are skipped
+# when they are not (the release is then signed ad hoc, and says so):
+#   DEVELOPER_ID_P12           a "Developer ID Application" certificate and its key, as a
+#                              base64-encoded .p12
+#   DEVELOPER_ID_P12_PASSWORD  the .p12's password
+#   NOTARY_APPLE_ID            the Apple ID to notarize with
+#   NOTARY_TEAM_ID             its team
+#   NOTARY_PASSWORD            an app-specific password for that Apple ID
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+      DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+      NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+      NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+      NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag says the version
+        run: |
+          version="$(sed -n 's/^let appVersion = "\(.*\)"$/\1/p' Sources/wholescreen/Version.swift)"
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Version.swift says $version"
+            exit 1
+          fi
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: swift test
+
+      - name: Import the Developer ID certificate
+        if: env.DEVELOPER_ID_P12 != ''
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password="$(openssl rand -hex 16)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p' | head -1)"
+          [[ -n $identity ]] || { echo "::error::No Developer ID Application identity in the certificate"; exit 1; }
+          echo "WHOLESCREEN_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: ./build.sh universal
+
+      - name: Notarize
+        if: env.DEVELOPER_ID_P12 != '' && env.NOTARY_APPLE_ID != ''
+        run: |
+          ditto -c -k --keepParent build/Wholescreen.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$NOTARY_APPLE_ID" \
+            --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD" --wait
+          xcrun stapler staple build/Wholescreen.app
+          echo "NOTARIZED=1" >> "$GITHUB_ENV"
+
+      - name: Package
+        run: |
+          zip="Wholescreen-$VERSION.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/Wholescreen.app "$zip"
+          shasum -a 256 "$zip" > "$zip.sha256"
+          cat "$zip.sha256"
+
+      - name: Notes
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          {
+            echo
+            echo "### Installing"
+            echo
+            echo "Unzip, move **Wholescreen.app** to Applications and open it. Full instructions, and building from source, are in the [README](https://github.com/${GITHUB_REPOSITORY}#install)."
+            if [[ ${NOTARIZED:-} != 1 ]]; then
+              echo
+              echo "This build is not notarized by Apple. The first time you open it, macOS says it cannot check it: choose Done, then System Settings → Privacy & Security → **Open Anyway**. Its signature is ad hoc, so macOS asks again for Accessibility and Screen Recording after each update. Building from source with \`./install.sh certificate\` avoids both."
+            fi
+          } >> notes.md
+          cat notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "Wholescreen-$VERSION.zip" "Wholescreen-$VERSION.zip.sha256" \
+            --title "Wholescreen $VERSION" --notes-file notes.md --verify-tag
